@@ -57,8 +57,8 @@ METHODS = [
     {
         "id": "mathlab", "name": "Verified self-improvement (Math Lab)", "icon": "🧮", "level": "Unique",
         "task": "GRPO (reinforcement learning)", "tab": "math",
-        "tagline": "The model practises endless self-checking problems, keeps only the attempts a checker proves correct, and learns from those.",
-        "analogy": "Like a student doing practice problems, marking them against an answer key, and re-studying only their own correct work.",
+        "tagline": "The model tries each problem several times. Groups with both a right and a wrong attempt train it with GRPO, and the original model stays the anchor.",
+        "analogy": "Like a student working a set, keeping the tries that missed as well as the ones that hit, and being graded on a quiz they never practised.",
         "data": "None. Problems are generated with their exact answers (maths today; any task you can write a checker for).",
         "gpu": "6-16 GB", "time": "About 10-20 min per round on a small model",
         "use_when": "You can CHECK answers with code (maths, code, formats, rules). No labels, no teacher model, aims practice at weak skills.",
@@ -133,7 +133,7 @@ def recommend(have, want):
         return "pretrain", "Training from scratch on raw text is the clearest way to see how language models are built.", ["sft"]
     if have == "nothing":
         if want == "reason":
-            return "mathlab", "No data needed: Math Lab generates unlimited practice problems with exact answers, checks every attempt, and the model learns only from its own verified successes.", ["grpo"]
+            return "mathlab", "No data needed: Math Lab generates unlimited practice problems with exact answers, trains on groups that contain both a hit and a miss, and grades a held-out quiz the practice set did not write.", ["grpo"]
         return "distill", "No data? A bigger model can write practice material for you from a topic or from public text, then your model learns from it.", ["sft"]
     if have == "docs":
         return "distill", "Your documents get turned into question-and-answer practice automatically, then your model is fine-tuned on it with LoRA.", ["lora"]

@@ -52,6 +52,28 @@ def reward_reasoning_shown(prompts, completions, **kw):
     return [0.2 if len(_text(c).split()) > 25 else 0.0 for c in completions]
 
 
+def reward_math_lab(prompts, completions, answer=None, **kw):
+    """Math Lab reward: a correct answer scores, shown work scores only when the answer is correct.
+
+    Length on its own scores nothing, so a long wrong attempt does not beat a short wrong one,
+    and a correct solution that shows the steps beats a bare correct number.
+    """
+    import math_gym
+    import math_signal
+    out = []
+    for completion, gold in zip(completions, answer or [None] * len(completions)):
+        text = _text(completion)
+        expected = str(gold).split("####")[-1].strip() if gold is not None else None
+        correct = expected is not None and math_gym.is_correct(text, expected)
+        score = 1.0 if correct else 0.0
+        if math_gym.has_boxed(text):
+            score += 0.1
+        if correct and math_signal.shows_work(text):
+            score += 0.15
+        out.append(score)
+    return out
+
+
 def reward_concise(prompts, completions, **kw):
     return [max(0.0, 1.0 - abs(len(_text(c).split()) - 40) / 120.0) for c in completions]
 
@@ -80,6 +102,8 @@ def custom_reward(path):
 def get_rewards(args):
     if args.reward == "custom":
         return [custom_reward(args.reward_file)]
+    if args.reward == "math_lab":
+        return [reward_math_lab]
     if args.reward == "math":
         return [reward_math, reward_reasoning_shown]
     if args.reward == "concise":
@@ -140,9 +164,21 @@ def _train_grpo(args, live):
     model = device_utils.to_device(model)
     if quant is not None:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    # An existing adapter keeps training on the anchor weights. With beta > 0, TRL turns the
+    # adapter off to score the KL term, so the reference stays the original model.
+    peft_config = LoraConfig(r=args.lora_r, lora_alpha=args.lora_r * 2, lora_dropout=0.05,
+                             task_type="CAUSAL_LM", target_modules="all-linear")
+    if args.init_adapter:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+        peft_config = None
+        print(f"--> continuing adapter {args.init_adapter}; KL reference is {args.model}")
 
     live.phase("Loading dataset")
-    if args.dataset == "math_gym":
+    if args.dataset_file:
+        ds = llm_data.load_raw(args.dataset_file, split=args.split)
+        print(f"--> loaded prompts from {args.dataset_file}")
+    elif args.dataset == "math_gym":
         import math_gym
         from datasets import Dataset
         lo, _, hi = args.levels.partition("-")
@@ -152,8 +188,10 @@ def _train_grpo(args, live):
     else:
         subset = args.subset or ("main" if args.dataset == "openai/gsm8k" else None)
         ds = llm_data.load_raw(args.dataset, split=args.split, subset=subset)
-    system = (None if (args.reward == "math" and args.dataset == "math_gym") else
-              "Think step by step, then put the final answer in \boxed{}." if args.reward == "math" else
+    prompt_already_instructs = args.reward in ("math", "math_lab") and (
+        args.dataset in ("math_gym", "math_lab") or args.dataset_file)
+    system = (None if prompt_already_instructs else
+              "Think step by step, then put the final answer in \\boxed{}." if args.reward in ("math", "math_lab") else
               "First think inside <think></think> tags, then give the final answer." if args.reward == "format" else None)
     ds = to_prompts(ds, system)
     if args.max_samples:
@@ -163,6 +201,11 @@ def _train_grpo(args, live):
     n_gen = args.num_generations
     batch = max(args.batch_size, 1) * n_gen  # per-device batch must be a multiple of num_generations
     mp = device_utils.mixed_precision()
+    # math_lab: do not divide advantages by the group std (that biases easy questions), and do not
+    # divide the loss by completion length (that biases short answers). beta > 0 keeps a KL anchor.
+    beta = args.beta if args.beta is not None else (0.04 if args.reward == "math_lab" else 0.0)
+    scale_rewards = args.scale_rewards or ("none" if args.reward == "math_lab" else "group")
+    loss_type = args.loss_type or ("dr_grpo" if args.reward == "math_lab" else "dapo")
     config = GRPOConfig(
         output_dir=args.output_dir,
         num_generations=n_gen,
@@ -183,13 +226,17 @@ def _train_grpo(args, live):
         save_total_limit=2,
         report_to=args.report_to,
         temperature=0.9,
+        beta=beta,
+        scale_rewards=scale_rewards,
+        loss_type=loss_type,
+        mask_truncated_completions=args.reward == "math_lab",
         dataloader_pin_memory=device_utils.accelerator() == "cuda",
         **device_utils.extra_training_args(),
     )
+    print(f"--> GRPO loss={loss_type}  scale_rewards={scale_rewards}  beta={beta}")
     trainer = GRPOTrainer(
         model=model, args=config, train_dataset=ds, reward_funcs=get_rewards(args), processing_class=tokenizer,
-        peft_config=LoraConfig(r=args.lora_r, lora_alpha=args.lora_r * 2, lora_dropout=0.05,
-                               task_type="CAUSAL_LM", target_modules="all-linear"),
+        peft_config=peft_config,
         callbacks=[live.callback()],
     )
     t0 = time.time()
@@ -212,7 +259,13 @@ if __name__ == "__main__":
     p.add_argument("--dataset", default="openai/gsm8k")
     p.add_argument("--subset", default=None)
     p.add_argument("--split", default="train")
-    p.add_argument("--reward", default="math", choices=["math", "concise", "format", "keywords", "custom"])
+    p.add_argument("--reward", default="math", choices=["math", "math_lab", "concise", "format", "keywords", "custom"])
+    p.add_argument("--dataset_file", default=None, help="JSONL with prompt and answer columns; used instead of --dataset")
+    p.add_argument("--init_adapter", default=None, help="Continue this LoRA. The KL reference stays --model.")
+    p.add_argument("--beta", type=float, default=None, help="KL weight toward the reference model. math_lab defaults to 0.04.")
+    p.add_argument("--scale_rewards", default=None, choices=["group", "batch", "none"],
+                   help="math_lab defaults to none so easy questions are not up-weighted")
+    p.add_argument("--loss_type", default=None, help="math_lab defaults to dr_grpo, which does not prefer short answers")
     p.add_argument("--reward_file", default=None, help="for --reward custom: a .py file with reward(prompts, completions, **cols)")
     p.add_argument("--levels", default="1-3", help="for --dataset math_gym: difficulty levels, e.g. 1-4")
     p.add_argument("--n_problems", type=int, default=2000, help="for --dataset math_gym: how many problems to generate")

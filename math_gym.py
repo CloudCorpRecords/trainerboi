@@ -10,10 +10,13 @@ practise forever, we know instantly whether it was right, and we can aim practic
   SKILLS, INSTRUCTION
 """
 
+import ast
 import math
 import random
 import re
 from fractions import Fraction
+
+import math_heldout
 
 INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
 
@@ -28,6 +31,8 @@ def _n(rng, level, lo=1):
 
 
 def _fmt(fr):
+    if isinstance(fr, str):
+        return fr
     fr = Fraction(fr)
     return str(fr.numerator) if fr.denominator == 1 else f"{fr.numerator}/{fr.denominator}"
 
@@ -188,6 +193,48 @@ def g_multistep_word(rng, lv):
             "How much change does the cashier give back, in dollars?"), cash - total
 
 
+def g_quadratic(rng, lv):
+    """x^2 - (r1+r2)x + r1*r2 = 0, built from two different integer roots."""
+    r1 = rng.randint(-3 - lv, 2 + lv)
+    r2 = rng.randint(r1 + 1, r1 + 2 + lv)
+    total, product = r1 + r2, r1 * r2
+    mid = f"- {total}x" if total > 0 else (f"+ {-total}x" if total < 0 else "")
+    if product > 0:
+        last = f"+ {product}"
+    elif product < 0:
+        last = f"- {-product}"
+    else:
+        last = ""
+    equation = " ".join(f"x^2 {mid} {last}".split())
+    return (f"The equation {equation} = 0 has two different integer roots. What is the larger root?", max(r1, r2))
+
+
+def g_simplify(rng, lv):
+    """(m*a x + m*b) / m simplifies to a x + b. The gold answer is the simplified polynomial."""
+    a = rng.randint(2, 4 + lv)
+    m = rng.randint(2, 5)
+    b = rng.randint(1, 4 + lv)
+    return (f"Simplify ({m * a}x + {m * b})/{m}. Write the result as a polynomial in x, like 2x+3.",
+            f"{a}x+{b}")
+
+
+def g_derivative(rng, lv):
+    """Derivative of a*x^n + b*x, with the gold polynomial computed from the power rule."""
+    a = rng.randint(2, 3 + lv)
+    n = rng.randint(2, 3 + (1 if lv >= 3 else 0))
+    b = rng.randint(1, 4 + lv)
+    coef, power = a * n, n - 1
+    if power == 1:
+        deriv = f"{coef}x+{b}"
+    else:
+        deriv = f"{coef}x^{power}+{b}"
+    return (f"What is the derivative of {a}x^{n} + {b}x with respect to x? "
+            "Write a polynomial in x, like 6x+2.", deriv)
+
+
+ALGEBRA_SKILLS = ("quadratic equations", "simplifying expressions", "derivatives")
+
+
 SKILLS = {
     "addition & subtraction": (g_addsub, 1), "multiplication": (g_mul, 1), "division": (g_div, 1),
     "order of operations": (g_order, 1), "fractions": (g_fraction, 2), "percentages": (g_percent, 2),
@@ -195,6 +242,8 @@ SKILLS = {
     "remainders & powers": (g_mod_pow, 1), "sequences": (g_sequence, 1), "statistics": (g_stats, 2),
     "counting": (g_counting, 3), "probability": (g_probability, 2), "geometry": (g_geometry, 1),
     "word problems": (g_word, 1), "multi-step word problems": (g_multistep_word, 2),
+    "quadratic equations": (g_quadratic, 3), "simplifying expressions": (g_simplify, 3),
+    "derivatives": (g_derivative, 4),
 }
 
 
@@ -209,12 +258,13 @@ def make_set(n, levels=(1, 2, 3), skills=None, weights=None, seed=0):
     rng = random.Random(seed)
     skills = list(skills or SKILLS)
     w = [max(0.02, (weights or {}).get(s, 1.0)) for s in skills]
+    blocked = math_heldout.questions()
     out, seen, tries = [], set(), 0
     while len(out) < n and tries < n * 30:
         tries += 1
         s = rng.choices(skills, w)[0]
         p = problem(s, rng.choice(list(levels)), rng)
-        if p["question"] in seen:
+        if p["question"] in seen or p["question"] in blocked:
             continue
         seen.add(p["question"])
         out.append(p)
@@ -277,12 +327,103 @@ def to_fraction(s):
             return None
 
 
-def is_correct(text, gold):
-    pred = to_fraction(extract_answer(text))
-    g = to_fraction(gold)
-    if pred is None or g is None:
+def _has_variable(value):
+    """True when the text uses x as a polynomial variable, not a unit word like cm."""
+    return bool(re.search(r"(?<![A-Za-z])x(?![A-Za-z])", str(value or ""), re.I))
+
+
+def _python_expr(value):
+    text = str(value).strip().replace("$", "").replace("{", "").replace("}", "")
+    text = text.replace("^", "**").replace("\\cdot", "*").replace("×", "*")
+    text = re.sub(r"\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", text)
+    text = re.sub(r"(\d)\s*([A-Za-z(])", r"\1*\2", text)
+    text = re.sub(r"([A-Za-z)])\s*\(", r"\1*(", text)
+    text = re.sub(r"\)\s*([A-Za-z])", r")*\1", text)
+    return text.replace(" ", "")
+
+
+def _eval_expr(node, env):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return Fraction(node.value)
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(node.id)
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return -_eval_expr(node.operand, env)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _eval_expr(node.operand, env)
+    if isinstance(node, ast.BinOp):
+        left, right = _eval_expr(node.left, env), _eval_expr(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.Pow) and right.denominator == 1 and right.numerator >= 0:
+            return left ** right.numerator
+    raise ValueError("unsupported expression")
+
+
+def _numeric_equal(left, right):
+    points = (2, 3, 5, 7, 11, 13)
+    try:
+        a = ast.parse(_python_expr(left), mode="eval")
+        b = ast.parse(_python_expr(right), mode="eval")
+    except SyntaxError:
         return False
-    return pred == g or abs(float(pred) - float(g)) <= 1e-6 * max(1.0, abs(float(g)))
+    try:
+        for x in points:
+            env = {"x": Fraction(x)}
+            if _eval_expr(a.body, env) != _eval_expr(b.body, env):
+                return False
+    except (ValueError, ZeroDivisionError):
+        return False
+    return True
+
+
+def _sympy_equal(left, right):
+    """Exact algebraic comparison when sympy is installed.
+
+    sympy is an optional dependency: the dependency-free test run still imports
+    this module, and the numeric spot-check covers the same polynomials.
+    """
+    try:
+        import sympy
+    except ImportError:
+        return None
+    try:
+        symbol = sympy.symbols("x")
+        diff = sympy.simplify(sympy.sympify(_python_expr(left), locals={"x": symbol})
+                              - sympy.sympify(_python_expr(right), locals={"x": symbol}))
+    except (TypeError, ValueError, sympy.SympifyError):
+        return None
+    return diff == 0
+
+
+def expressions_equal(left, right):
+    """True when two polynomials in x are the same expression."""
+    checked = _sympy_equal(left, right)
+    if checked is not None:
+        return checked
+    return _numeric_equal(left, right)
+
+
+def is_correct(text, gold):
+    pred = extract_answer(text)
+    if pred is None:
+        return False
+    gold_s = str(gold).strip()
+    if _has_variable(gold_s) or _has_variable(pred):
+        return expressions_equal(pred, gold_s)
+    got = to_fraction(pred)
+    expected = to_fraction(gold_s)
+    if got is None or expected is None:
+        return False
+    return got == expected or abs(float(got) - float(expected)) <= 1e-6 * max(1.0, abs(float(expected)))
 
 
 def has_boxed(text):

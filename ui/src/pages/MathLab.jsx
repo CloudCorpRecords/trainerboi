@@ -33,7 +33,7 @@ export default function MathLab() {
     <div className="page">
       <div className="owl-corner"><Friend who="owl" size={92} mood={running ? 'think' : d?.state === 'done' ? 'cheer' : 'happy'}
           quip={running ? 'Hmm, let me think… 🤔' : d?.state === 'done' ? (rounds.length > 1 && now.overall > base.overall ? 'Splendid! Top marks! 🎉' : 'Well practised!') : 'Care to practise some sums?'} /></div>
-      <PageHeader title="Math playground 🧮" sub="No homework to collect! The model practises endless problems that check themselves, keeps only the answers that are proven right, and learns from those — just like a student with a friendly answer key." />
+      <PageHeader title="Math playground 🧮" sub="No homework to collect. The model tries each problem several times, learns from groups that contain both a hit and a miss, and is also graded on a held-out quiz it never practised." />
       <div className="grid" style={{ gridTemplateColumns: '320px 1fr', alignItems: 'start' }}>
         <div className="stack">
           <Card title="A new practice session">
@@ -73,14 +73,17 @@ export default function MathLab() {
               {running && <Progress value={d.rounds_total ? doneRounds / d.rounds_total : null} />}
               {d.error && <div className="callout bad" style={{ flexDirection: 'column' }}><b>Oops — a small hiccup{d.help ? `: ${d.help.title.toLowerCase()}` : ''}. Your progress so far is safe.</b>{d.help && <div>{d.help.advice}</div>}<details><summary>Technical details</summary><pre className="log">{d.error.slice(-1500)}</pre></details></div>}
               <div className="grid g4">
-                <Stat label="Exam score" value={now ? Math.round(100 * now.overall) : '–'} unit="%" sub={rounds.length > 1 ? `started at ${Math.round(100 * base.overall)}%` : 'before training'} tone={rounds.length > 1 && now.overall > base.overall ? 'ok' : undefined} />
+                <Stat label="Gym exam" value={now ? Math.round(100 * now.overall) : '–'} unit="%" sub={rounds.length > 1 ? `started at ${Math.round(100 * base.overall)}%` : 'steers practice'} tone={rounds.length > 1 && now.overall > base.overall ? 'ok' : undefined} />
+                <Stat label="Held-out exam" value={now && now.heldout != null ? Math.round(100 * now.heldout) : '–'} unit="%" sub={rounds.length > 1 && base.heldout != null ? `started at ${Math.round(100 * base.heldout)}%` : 'problems the gym did not write'} tone={rounds.length > 1 && now.heldout > base.heldout ? 'ok' : undefined} />
                 <Stat label="Rounds done" value={`${doneRounds}/${d.rounds_total || '?'}`} />
-                <Stat label="Verified solutions learned" value={fmt.n(d.kept || 0)} sub="proven correct by a checker" />
-                <Stat label="Answers in \boxed{}" value={now ? Math.round(100 * now.boxed_pct) : '–'} unit="%" />
+                <Stat label="Problems used to learn" value={fmt.n(d.kept || 0)} sub={now?.learn === 'grpo' ? 'mixed groups sent to GRPO' : now?.learn === 'cold_start' ? 'correct attempts that showed the work' : 'waiting for a round'} />
               </div>
-              <Card title="Exam score after each round 🌱">
+              <Card title="Scores after each round 🌱">
                 <LineChart xLabel="round" yLabel="" height={190} empty="The first score appears after the opening exam…"
-                  series={[{ name: 'exam score (%)', color: 'var(--accent-2)', points: rounds.map((r) => ({ x: r.round, y: 100 * r.overall })) }]} />
+                  series={[
+                    { name: 'gym exam (%)', color: 'var(--accent-2)', points: rounds.map((r) => ({ x: r.round, y: 100 * r.overall })) },
+                    { name: 'held-out (%)', color: 'var(--accent)', points: rounds.filter((r) => r.heldout != null).map((r) => ({ x: r.round, y: 100 * r.heldout })) },
+                  ]} />
               </Card>
               <Card title={rounds.length > 1 ? 'Accuracy by skill — before (grey) vs now' : 'Accuracy by skill (starting point)'}>
                 {skillRows.length ? <Bars rows={skillRows} /> : <div className="muted">Waiting for the opening exam…</div>}

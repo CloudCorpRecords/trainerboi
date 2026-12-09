@@ -726,6 +726,57 @@ def math_runs():
     return out
 
 
+def _same_site(req: Request):
+    site = req.headers.get("sec-fetch-site")
+    if site is not None and site not in ("same-origin", "none"):
+        err("cross-site request refused", 403)
+
+
+@app.post("/api/math/problems")
+async def math_problems(req: Request):
+    """Problems for any agent. Answers stay on the server unless include_answer is set."""
+    _same_site(req)
+    import math_studio
+    body = await req.json()
+    try:
+        return {"problems": math_studio.problems(
+            n=body.get("n", 10), skills=body.get("skills"), levels=body.get("levels") or [1, 2, 3],
+            seed=body.get("seed", 0), source=body.get("source", "gym"),
+            include_answer=bool(body.get("include_answer")),
+        )}
+    except (TypeError, ValueError) as exc:
+        err(str(exc))
+
+
+@app.post("/api/math/grade")
+async def math_grade(req: Request):
+    """Grade attempts and return a per-skill weakness map. The gold answer is not returned."""
+    _same_site(req)
+    import math_studio
+    body = await req.json()
+    try:
+        return math_studio.grade(body.get("attempts") or [])
+    except (TypeError, ValueError) as exc:
+        err(str(exc))
+
+
+@app.get("/api/math/exam")
+def math_exam():
+    import math_studio
+    return {"exam": "heldout", "problems": math_studio.problems(n=100, source="heldout")}
+
+
+@app.post("/api/math/weakness")
+async def math_weakness(req: Request):
+    _same_site(req)
+    import math_studio
+    body = await req.json()
+    try:
+        return {"weakness": math_studio.weakness_from_skills(body.get("skills") or {})}
+    except (TypeError, ValueError) as exc:
+        err(str(exc))
+
+
 @app.get("/api/math/{name}")
 def math_detail(name: str):
     nm(name)

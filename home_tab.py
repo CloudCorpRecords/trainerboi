@@ -47,7 +47,7 @@ def build_tab():
             gr.Markdown(
                 "| Sidebar | What's inside |\n|---|---|\n"
                 "| ✨ **Guided training** | Pick a goal → add data → choose time → watch, test and chat. The easiest path. |\n"
-                "| 🧮 **Math Lab** | Teach a model maths with no data: unlimited self-checking problems, learns from its verified successes. |\n"
+                "| 🧮 **Math Lab** | Teach a model maths with no data: unlimited self-checking problems, GRPO on mixed attempts, and a held-out quiz. |\n"
                 "| 📚 **Data** | *Build* (any files, web, YouTube, GitHub, Hugging Face) · *Library* (explore, edit, **Data doctor**, mix, export) · *AI generator* |\n"
                 "| 🛠️ **Manual training** | *Live training* (every setting + **recommended settings**) · *Methods* (SFT, LoRA, DPO, ORPO, KTO, RL…) · *Auto-tune* |\n"
                 "| 🏆 **My models** · 💬 **Chat & share** | *My models* (every model you trained, chat, zip, publish, public link) · *Chat* · *Compare* · *Export* (GGUF, Ollama) |\n"

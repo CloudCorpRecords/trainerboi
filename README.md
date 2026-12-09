@@ -33,7 +33,7 @@ computer — NVIDIA GPU or Apple Silicon. A beginner gets a good result in a few
 *Free, open-source, and everything stays on your computer. Needs an NVIDIA GPU. Windows may show a SmartScreen warning because the installer isn't code-signed yet: click **More info → Run anyway**. On a Mac? See [Install](#install).*
 
 * ✨ **Guided training** - pick a goal, drop in data (or none), and it chooses the model, method and settings, then shows a live run.
-* 🧮 **Math Lab** - teach a model maths with no dataset: unlimited self-checking problems, learning only from verified answers.
+* 🧮 **Math Lab** - teach a model maths with no dataset: unlimited self-checking problems, GRPO on mixed attempts, and a held-out quiz.
 * 📚 **Data tools** - paste links / repos / datasets / a topic, auto-quality grading (Data doctor), one-click cleaning.
 * 🧭 **Many methods** - SFT, LoRA/QLoRA, DPO, ORPO, KTO, GRPO reinforcement learning, pretraining, verified self-improvement.
 * 🏆 **Share** - chat with your model, then send a zip, publish to Hugging Face, or open a temporary public link.
@@ -192,18 +192,30 @@ Run *Guided training → Check my GPU* once. Hardware fixes help most: cooling p
 
 ## Math Lab
 
-`math_gym.py` generates unlimited maths problems (17 skills, 5 levels) **with their exact answers** and checks replies robustly
-(`\boxed{}`, `####`, fractions, decimals, commas, %). `math_lab.py` runs rounds of **verified self-improvement**:
-exam the model → write new problems aimed at its weakest skills → sample several attempts each → keep only attempts a checker proves correct
-(shortest first) → fine-tune on them, merge, repeat. No dataset, no human labels, no teacher model.
+`math_gym.py` generates unlimited maths problems (arithmetic, word problems, and sympy-checked algebra) **with their exact answers** and checks replies robustly
+(`\boxed{}`, `####`, fractions, decimals, commas, %, and polynomials in `x`). `math_lab.py` runs rounds of **verified self-improvement**:
 
-Smoke test (Qwen2.5-0.5B-Instruct, 2 tiny rounds, 34-question exam): 44% → 62%; answers in `\boxed{}` 59% → 76%. Small sample: it shows the loop works,
-not a benchmark - run bigger rounds for real numbers. RL variant: `python train_llm_grpo.py --dataset math_gym --reward math`.
+1. Grade a gym exam (this steers practice) and a **held-out exam** whose questions the gym did not write.
+2. Sample several attempts at new problems aimed at the weak skills.
+3. Drop groups that are all right or all wrong. Train **GRPO** on the mixed groups (`--reward math_lab`), with the original model kept as the KL anchor. A correct answer that shows the work scores higher than a bare number. Length on its own scores nothing.
+4. If a round cannot find enough mixed groups, warm up on the correct attempts that show the work, longest reasoning first.
+
+No dataset, no human labels, no teacher model. The score that matters is the held-out exam, not the gym exam.
+
+```powershell
+python math_lab.py --model Qwen/Qwen2.5-0.5B-Instruct --rounds 3 --problems 400 --name math1
+python train_llm_grpo.py --dataset math_gym --reward math_lab --levels 1-4
+python math_studio.py
+```
+
+`math_studio.py` serves the same checker for any agent at `http://127.0.0.1:8765` (`POST /v1/problems`, `POST /v1/grade`, `GET /v1/exam`). The studio API exposes the same calls at `/api/math/problems`, `/api/math/grade` and `/api/math/exam`. Answers stay on the server unless a request sets `include_answer`.
+
+Smoke test (Qwen2.5-0.5B-Instruct, 2 tiny rounds, 34-question exam, older shortest-answer loop): 44% → 62%; answers in `\boxed{}` 59% → 76%. That run is not a benchmark for the GRPO loop.
 
 **Beyond maths:** anything you can check with code (SQL that returns the right rows, JSON matching a schema, code that passes your tests, your company's
 answer format) trains the same way: write a checker (`custom_reward_example.py`) and run
 `python train_llm_grpo.py --reward custom --reward_file my_checker.py --dataset my_questions.jsonl`.
-Not built yet: program-aided maths (model writes Python that is executed), learning from failed attempts (contrastive pairs), a library of shared checkers.
+Not built yet: program-aided maths (model writes Python that is executed) and a library of shared checkers beyond the math studio.
 
 ---
 

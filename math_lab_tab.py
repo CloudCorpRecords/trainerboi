@@ -92,16 +92,23 @@ def refresh(name):
     rounds = st.get("rounds", [])
     base = rounds[0]["overall"] if rounds else None
     cur = rounds[-1]["overall"] if rounds else None
+    held = rounds[-1].get("heldout") if rounds else None
+    held0 = rounds[0].get("heldout") if rounds else None
     delta = f" ({'+' if cur >= base else ''}{100 * (cur - base):.0f} points)" if rounds and len(rounds) > 1 else ""
+    held_delta = ""
+    if held is not None and held0 is not None and len(rounds) > 1:
+        held_delta = f" ({'+' if held >= held0 else ''}{100 * (held - held0):.0f} points from {_pct(held0)})"
     color = {"running": "#2563eb", "done": "#16a34a", "error": "#dc2626", "crashed": "#dc2626", "stopped": "#6b7280"}.get(state, "#6b7280")
     head = (f"<div style='display:flex;gap:24px;flex-wrap:wrap;align-items:center'>"
             f"<span class='tb-pill' style='background:{color}'>{state}</span><b>{st.get('phase', '')}</b></div>"
             f"<div class='tb-cards' style='margin-top:10px'>"
-            f"<div class='tb-card'><div class='lbl'>Exam score</div><div class='val'>{_pct(cur) if cur is not None else '-'}</div>"
-            f"<div class='sub'>{'started at ' + _pct(base) + delta if base is not None else ''}</div></div>"
+            f"<div class='tb-card'><div class='lbl'>Gym exam</div><div class='val'>{_pct(cur) if cur is not None else '-'}</div>"
+            f"<div class='sub'>{'started at ' + _pct(base) + delta if base is not None else 'steers practice'}</div></div>"
+            f"<div class='tb-card'><div class='lbl'>Held-out exam</div><div class='val'>{_pct(held) if held is not None else '-'}</div>"
+            f"<div class='sub'>{held_delta or 'problems the gym did not write'}</div></div>"
             f"<div class='tb-card'><div class='lbl'>Rounds done</div><div class='val'>{max(0, len(rounds) - 1)}/{st.get('rounds_total', '?')}</div></div>"
-            f"<div class='tb-card'><div class='lbl'>Verified solutions learned</div><div class='val'>{st.get('kept', 0):,}</div>"
-            f"<div class='sub'>only attempts a checker proved correct</div></div>"
+            f"<div class='tb-card'><div class='lbl'>Problems used to learn</div><div class='val'>{st.get('kept', 0):,}</div>"
+            f"<div class='sub'>mixed groups, or a shown-work warmup</div></div>"
             f"<div class='tb-card'><div class='lbl'>Answers in \\boxed{{}}</div><div class='val'>{_pct(rounds[-1]['boxed_pct']) if rounds else '-'}</div></div></div>")
     if st.get("error"):
         import friendly_errors
@@ -129,8 +136,8 @@ def build_tab():
         gr.Markdown(
             "## Teach a small model to do maths - with no dataset at all\n"
             "Every problem is **generated with its exact answer**, so the model can practise endlessly and a checker knows instantly whether it was right. "
-            "Each round it attempts new problems aimed at **its weakest skills**, we keep only the attempts **proven correct**, "
-            "and it learns from those. It improves from its own verified successes - on one laptop GPU, no teacher model, no human labels.")
+            "Each round it attempts new problems aimed at **its weakest skills**. Groups with both a right and a wrong attempt "
+            "train it with **GRPO**, the original model stays the anchor, and a **held-out exam** the gym did not write is the score that matters.")
         with gr.Row():
             with gr.Column(scale=1, min_width=300):
                 model = gr.Dropdown(MODELS, value=MODELS[0], allow_custom_value=True, label="Model to improve",
@@ -146,9 +153,9 @@ def build_tab():
                     stop_btn = gr.Button("■ Stop", variant="stop")
                 with gr.Accordion("What does it practise?", open=False):
                     gr.Markdown(", ".join(math_gym.SKILLS) + ".  \nAll answers are checked robustly (\\boxed{}, fractions, decimals, commas, %).")
-                gr.Markdown("**Prefer reinforcement learning?** Use *Live training → GRPO* with dataset `math_gym` and reward `math` "
-                            "(run `python train_llm_grpo.py --dataset math_gym --reward math`). For your own subject write a "
-                            "checker file and use `--reward custom --reward_file my_checker.py`.")
+                gr.Markdown("**Prefer reinforcement learning on your own prompts?** "
+                            "`python train_llm_grpo.py --dataset_file problems.jsonl --reward math_lab`. "
+                            "For your own subject write a checker file and use `--reward custom --reward_file my_checker.py`.")
             with gr.Column(scale=3):
                 run = gr.Dropdown(list_runs(), value=(list_runs() or [None])[0], label="Watching run", allow_custom_value=True)
                 head = gr.HTML()

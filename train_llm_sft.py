@@ -46,6 +46,9 @@ def build_model(args):
     import torch
     lora_targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
+    if getattr(args, "init_adapter", None) and args.backend == "unsloth":
+        raise RuntimeError("--init_adapter continues a LoRA on the HuggingFace backend; pass --backend hf")
+
     if args.backend == "unsloth":
         from unsloth import FastLanguageModel
         model, tokenizer = FastLanguageModel.from_pretrained(
@@ -81,6 +84,11 @@ def build_model(args):
     model = device_utils.to_device(model)
     if args.mode == "qlora":
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    if getattr(args, "init_adapter", None):
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+        print(f"--> continuing adapter {args.init_adapter}")
+        return model, tokenizer
     if args.mode != "full":
         model = get_peft_model(model, LoraConfig(
             r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05,
@@ -245,6 +253,7 @@ def parse_args(argv=None):
     p.add_argument("--sample_prompt", default="Explain what a neural network is in two sentences.",
                    help="Generated periodically so you can watch the model change (dashboard)")
     p.add_argument("--sample_every", type=int, default=50, help="0 disables sample generations")
+    p.add_argument("--init_adapter", default=None, help="Continue this LoRA on --model instead of starting a new one (hf backend)")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--merge", action="store_true", help="Also save a merged 16-bit model (unsloth backend)")
     p.add_argument("--report_to", default="tensorboard", help="tensorboard, wandb, none (comma-separated)")
