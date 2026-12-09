@@ -102,10 +102,10 @@ def refresh(name):
     head = (f"<div style='display:flex;gap:24px;flex-wrap:wrap;align-items:center'>"
             f"<span class='tb-pill' style='background:{color}'>{state}</span><b>{st.get('phase', '')}</b></div>"
             f"<div class='tb-cards' style='margin-top:10px'>"
-            f"<div class='tb-card'><div class='lbl'>Gym exam</div><div class='val'>{_pct(cur) if cur is not None else '-'}</div>"
+            f"<div class='tb-card'><div class='lbl'>Held-out quiz</div><div class='val'>{_pct(held) if held is not None else '-'}</div>"
+            f"<div class='sub'>{held_delta or 'the result that counts'}</div></div>"
+            f"<div class='tb-card'><div class='lbl'>Practice gym</div><div class='val'>{_pct(cur) if cur is not None else '-'}</div>"
             f"<div class='sub'>{'started at ' + _pct(base) + delta if base is not None else 'steers practice'}</div></div>"
-            f"<div class='tb-card'><div class='lbl'>Held-out exam</div><div class='val'>{_pct(held) if held is not None else '-'}</div>"
-            f"<div class='sub'>{held_delta or 'problems the gym did not write'}</div></div>"
             f"<div class='tb-card'><div class='lbl'>Rounds done</div><div class='val'>{max(0, len(rounds) - 1)}/{st.get('rounds_total', '?')}</div></div>"
             f"<div class='tb-card'><div class='lbl'>Problems used to learn</div><div class='val'>{st.get('kept', 0):,}</div>"
             f"<div class='sub'>mixed groups, or a shown-work warmup</div></div>"
@@ -120,7 +120,8 @@ def refresh(name):
         for s, a in rounds[-1]["skills"].items():
             if len(rounds) > 1:
                 rows.append({"skill": s, "accuracy": 100 * a, "when": "now"})
-    line = pd.DataFrame([{"round": r["round"], "accuracy": 100 * r["overall"]} for r in rounds]) if rounds else EMPTY_LINE
+    held_rows = [{"round": r["round"], "accuracy": 100 * r["heldout"]} for r in rounds if r.get("heldout") is not None]
+    line = pd.DataFrame(held_rows) if held_rows else (pd.DataFrame([{"round": r["round"], "accuracy": 100 * r["overall"]} for r in rounds]) if rounds else EMPTY_LINE)
     samples = ""
     lat = st.get("latest") or st.get("baseline")
     if lat:
@@ -136,17 +137,19 @@ def build_tab():
         gr.Markdown(
             "## Teach a small model to do maths - with no dataset at all\n"
             "Every problem is **generated with its exact answer**, so the model can practise endlessly and a checker knows instantly whether it was right. "
-            "Each round it attempts new problems aimed at **its weakest skills**. Groups with both a right and a wrong attempt "
-            "train it with **GRPO**, the original model stays the anchor, and a **held-out exam** the gym did not write is the score that matters.")
+            "The default session is **one short round**. It scouts a small set, trains **GRPO** on groups with both a right and a wrong attempt, "
+            "keeps the original model as the anchor, and the **held-out quiz** is the result.")
         with gr.Row():
             with gr.Column(scale=1, min_width=300):
                 model = gr.Dropdown(MODELS, value=MODELS[0], allow_custom_value=True, label="Model to improve",
                                     info="Bigger starts better but each round takes longer.")
-                rounds = gr.Slider(1, 8, value=3, step=1, label="Rounds of practice")
-                problems = gr.Slider(100, 3000, value=400, step=100, label="New problems per round")
+                rounds = gr.Slider(1, 8, value=1, step=1, label="Rounds of practice")
+                problems = gr.Slider(32, 256, value=64, step=32, label="Scout problems per round",
+                                    info="Only groups with both a hit and a miss are trained.")
                 samples = gr.Slider(2, 8, value=4, step=1, label="Attempts per problem",
-                                    info="More attempts find more correct solutions on hard problems.")
-                max_level = gr.Slider(1, 5, value=3, step=1, label="Hardest level", info="1 = easy arithmetic, 5 = multi-step, big numbers")
+                                    info="More attempts make a mixed group more likely.")
+                max_level = gr.Slider(1, 5, value=2, step=1, label="Hardest level",
+                                    info="Starts at level 1. A harder level opens after a mixed round.")
                 name = gr.Textbox(label="Run name (optional)")
                 with gr.Row():
                     go = gr.Button("▶ Start practising", variant="primary")
@@ -162,7 +165,7 @@ def build_tab():
                 with gr.Row():
                     bar = gr.BarPlot(EMPTY_BAR, x="skill", y="accuracy", color="when", title="Accuracy by skill (%)", height=330,
                                      x_label_angle=-40, y_lim=[0, 100], x_title=" ")
-                    line = gr.LinePlot(EMPTY_LINE, x="round", y="accuracy", title="Exam score after each round (%)", height=330,
+                    line = gr.LinePlot(EMPTY_LINE, x="round", y="accuracy", title="Held-out quiz after each round (%)", height=330,
                                        y_lim=[0, 100])
                 info = gr.Markdown()
                 with gr.Accordion("Example answers from the latest exam", open=False):

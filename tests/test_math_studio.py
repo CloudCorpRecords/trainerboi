@@ -10,6 +10,7 @@ import os
 import random
 import re
 import shutil
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -234,6 +235,85 @@ class AgentApiTest(unittest.TestCase):
         status, body = self._json("POST", "/v1/problems", {"source": "contest"})
         self.assertEqual(status, 400)
         self.assertIn("source", body["error"])
+
+    def test_heldout_answers_are_not_handed_out(self):
+        status, body = self._json("POST", "/v1/problems", {"source": "heldout", "include_answer": True})
+        self.assertEqual(status, 400)
+        self.assertIn("held-out", body["error"])
+
+    def test_health_names_the_checker(self):
+        status, body = self._json("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertIn(body["checker"], ("sympy", "numeric"))
+
+
+class RewardAndCurriculumTest(unittest.TestCase):
+    def test_wrong_answers_score_zero_even_when_boxed_or_long(self):
+        self.assertEqual(S.score_math_lab("\\boxed{5}", "4"), 0.0)
+        long_wrong = "so I write a long explanation and still finish with \\boxed{5}"
+        self.assertEqual(S.score_math_lab(long_wrong, "4"), 0.0)
+
+    def test_bonuses_count_only_on_a_correct_answer(self):
+        bare = S.score_math_lab("4", "4")
+        boxed = S.score_math_lab("\\boxed{4}", "4")
+        shown = S.score_math_lab("I add the ones and then the tens, so the total is \\boxed{4}.", "4")
+        self.assertGreater(boxed, bare)
+        self.assertGreater(shown, boxed)
+
+    def test_levels_climb_only_after_mixed_rounds(self):
+        self.assertEqual(S.practice_levels(1, 2, 0), (1,))
+        self.assertEqual(S.practice_levels(1, 2, 1), (1, 2))
+        self.assertEqual(S.practice_levels(1, 2, 5), (1, 2))
+
+    def test_format_warmup_is_a_correct_boxed_answer(self):
+        problem = G.problem("addition & subtraction", 1, random.Random(0))
+        rows = S.format_warmup_rows([problem])
+        self.assertTrue(G.is_correct(rows[0]["messages"][1]["content"], problem["answer"]))
+        self.assertTrue(G.has_boxed(rows[0]["messages"][1]["content"]))
+        self.assertNotIn(problem["question"], H.questions())
+
+    def test_a_trained_round_is_graded_before_it_is_trained_again(self):
+        self.assertEqual(math_lab.loop_start([], 1), ("baseline", 0))
+        baseline = [{"round": 0, "exam_state": "done", "overall": 0.1, "skills": {}}]
+        self.assertEqual(math_lab.loop_start(baseline, 1), ("train", 1))
+        pending = baseline + [{"round": 1, "exam_state": "pending"}]
+        self.assertEqual(math_lab.loop_start(pending, 1), ("grade", 1))
+        finished = baseline + [{"round": 1, "exam_state": "done", "overall": 0.2}]
+        self.assertEqual(math_lab.loop_start(finished, 1), ("finish", None))
+
+
+class CheckerHardeningTest(unittest.TestCase):
+    def test_a_caller_cannot_replace_a_stored_answer(self):
+        bank = math_studio.Bank(path=None)
+        real = H.exam()[0]["answer"]
+        forged = math_studio.grade([{"id": "heldout-0", "answer": "0", "response": "\\boxed{0}"}], bank=bank)
+        self.assertFalse(forged["results"][0]["correct"])
+        honest = math_studio.grade([{"id": "heldout-0", "answer": "0", "response": "\\boxed{" + real + "}"}], bank=bank)
+        self.assertTrue(honest["results"][0]["correct"])
+
+    def test_bank_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "bank.json")
+            first = math_studio.Bank(path)
+            problem = {"question": "What is 2 + 2?", "answer": "4", "skill": "addition & subtraction", "level": 1}
+            problem_id = first.remember(problem)
+            second = math_studio.Bank(path)
+            graded = math_studio.grade([{"id": problem_id, "response": "\\boxed{4}"}], bank=second)
+            self.assertTrue(graded["results"][0]["correct"])
+            with open(path, encoding="utf-8") as handle:
+                self.assertNotIn("heldout-0", json.load(handle))
+
+    def test_non_local_bind_requires_a_token(self):
+        math_studio.require_local_or_token("127.0.0.1", None)
+        math_studio.require_local_or_token("0.0.0.0", "secret")
+        with self.assertRaises(ValueError):
+            math_studio.require_local_or_token("0.0.0.0", None)
+
+    def test_token_check(self):
+        self.assertTrue(math_studio.token_ok({}, None))
+        self.assertFalse(math_studio.token_ok({}, "secret"))
+        self.assertTrue(math_studio.token_ok({"Authorization": "Bearer secret"}, "secret"))
+        self.assertFalse(math_studio.token_ok({"Authorization": "Bearer other"}, "secret"))
 
 
 if __name__ == "__main__":

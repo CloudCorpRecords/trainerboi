@@ -193,22 +193,22 @@ Run *Guided training → Check my GPU* once. Hardware fixes help most: cooling p
 ## Math Lab
 
 `math_gym.py` generates unlimited maths problems (arithmetic, word problems, and sympy-checked algebra) **with their exact answers** and checks replies robustly
-(`\boxed{}`, `####`, fractions, decimals, commas, %, and polynomials in `x`). `math_lab.py` runs rounds of **verified self-improvement**:
+(`\boxed{}`, `####`, fractions, decimals, commas, %, and polynomials in `x`). `math_lab.py` runs a **short session** by default: one round, 64 scout problems, levels 1–2, on the 0.5B model.
 
-1. Grade a gym exam (this steers practice) and a **held-out exam** whose questions the gym did not write.
-2. Sample several attempts at new problems aimed at the weak skills.
-3. Drop groups that are all right or all wrong. Train **GRPO** on the mixed groups (`--reward math_lab`), with the original model kept as the KL anchor. A correct answer that shows the work scores higher than a bare number. Length on its own scores nothing.
-4. If a round cannot find enough mixed groups, warm up on the correct attempts that show the work, longest reasoning first.
+1. Grade a small gym exam (two questions per skill; this steers practice) and a **held-out quiz** whose questions the gym did not write. The held-out quiz is the result.
+2. Teach the box format on a few easy gym problems, then scout new problems aimed at the weak skills.
+3. Drop groups that are all right or all wrong. Train **GRPO** on the mixed groups (`--reward math_lab`), with the original model kept as the KL anchor. A correct answer scores 1. A box and shown work add a bonus only when that answer is correct. A wrong answer scores 0.
+4. Grade the next exam with the adapter still attached. Merge a full model once, when the run finishes. A harder level opens only after a round that still had mixed groups.
 
-No dataset, no human labels, no teacher model. The score that matters is the held-out exam, not the gym exam.
+No dataset, no human labels, no teacher model. A one-question wiggle on the 24-question quiz is not a result; the screen marks a gain only after more than two extra questions.
 
 ```powershell
-python math_lab.py --model Qwen/Qwen2.5-0.5B-Instruct --rounds 3 --problems 400 --name math1
-python train_llm_grpo.py --dataset math_gym --reward math_lab --levels 1-4
+python math_lab.py --model Qwen/Qwen2.5-0.5B-Instruct --name math1
+python train_llm_grpo.py --dataset math_gym --reward math_lab --levels 1-2
 python math_studio.py
 ```
 
-`math_studio.py` serves the same checker for any agent at `http://127.0.0.1:8765` (`POST /v1/problems`, `POST /v1/grade`, `GET /v1/exam`). The studio API exposes the same calls at `/api/math/problems`, `/api/math/grade` and `/api/math/exam`. Answers stay on the server unless a request sets `include_answer`.
+`math_studio.py` serves the same checker for any agent at `http://127.0.0.1:8765` (`POST /v1/problems`, `POST /v1/grade`, `GET /v1/exam`). The studio API exposes the same calls at `/api/math/problems`, `/api/math/grade` and `/api/math/exam`. Problem ids are stored in `runs/math-studio/bank.json`, so a grade still works after a restart. Held-out answers are never returned, and a caller cannot replace the gold for a problem the checker already knows. Bind a non-local host only with `--token`. Install sympy (`requirements-app.txt`) so algebra is checked exactly; without it the checker says it is using a numeric fallback.
 
 Smoke test (Qwen2.5-0.5B-Instruct, 2 tiny rounds, 34-question exam, older shortest-answer loop): 44% → 62%; answers in `\boxed{}` 59% → 76%. That run is not a benchmark for the GRPO loop.
 

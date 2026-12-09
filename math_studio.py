@@ -6,6 +6,7 @@ gets a grade plus a per-skill weakness map. Trainer Boy's Math Lab uses the
 same checker.
 
   python math_studio.py                 # http://127.0.0.1:8765
+  python math_studio.py --host 0.0.0.0 --token "$MATH_STUDIO_TOKEN"
   GET  /v1/skills
   GET  /v1/exam                         # held-out questions, answers withheld
   POST /v1/problems   {"n": 10, "levels": [1, 3], "source": "gym"|"algebra"|"heldout", "seed": 0}
@@ -13,11 +14,16 @@ same checker.
   POST /v1/weakness   {"skills": {"fractions": 0.4}}
 
 Answers stay on the server unless the request sets "include_answer": true.
-A grade request may also pass "answer" itself when the caller already has it.
+Held-out answers are never included. A stored problem keeps its own gold.
+Dynamic problem ids are saved in runs/math-studio/bank.json.
+A non-local bind requires --token.
 """
 
 import argparse
+import hmac
 import json
+import os
+import threading
 import uuid
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,25 +33,64 @@ import math_heldout as H
 import math_signal as S
 
 MAX_BATCH = 500
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_BANK = os.path.join(ROOT, "runs", "math-studio", "bank.json")
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 class Bank:
-    def __init__(self):
+    """Problem ids and gold answers. Dynamic ids are stored on disk and survive a restart.
+
+    Held-out items are reloaded from code so a restart cannot drift from the exam.
+    """
+
+    def __init__(self, path=DEFAULT_BANK):
+        self.path = path
+        self.lock = threading.Lock()
         self.items = {}
         for index, problem in enumerate(H.exam()):
             self.items[f"heldout-{index}"] = problem
+        self._load()
+
+    def _load(self):
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(saved, dict):
+            return
+        for key, problem in saved.items():
+            if str(key).startswith("heldout-") or not isinstance(problem, dict):
+                continue
+            if "question" in problem and "answer" in problem:
+                self.items[str(key)] = problem
+
+    def _save(self):
+        if not self.path:
+            return
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        dynamic = {key: value for key, value in self.items.items() if not str(key).startswith("heldout-")}
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(dynamic, handle)
+        os.replace(tmp, self.path)
 
     def remember(self, problem):
-        if len(self.items) > 5000:
-            for key in list(self.items):
-                if key.startswith("heldout-"):
-                    continue
-                self.items.pop(key, None)
-                if len(self.items) < 4000:
-                    break
-        problem_id = f"p-{uuid.uuid4().hex[:12]}"
-        self.items[problem_id] = problem
-        return problem_id
+        with self.lock:
+            if len(self.items) > 5000:
+                for key in list(self.items):
+                    if str(key).startswith("heldout-"):
+                        continue
+                    self.items.pop(key, None)
+                    if len(self.items) < 4000:
+                        break
+            problem_id = f"p-{uuid.uuid4().hex[:12]}"
+            self.items[problem_id] = problem
+            self._save()
+            return problem_id
 
 
 BANK = Bank()
@@ -73,6 +118,8 @@ def problems(n=10, skills=None, levels=(1, 2, 3), seed=0, source="gym", include_
     if isinstance(levels, int):
         levels = (levels,)
     if source == "heldout":
+        if include_answer:
+            raise ValueError("held-out answers stay on the server")
         chosen = H.exam()[:n]
         ids = [f"heldout-{i}" for i in range(len(chosen))]
     else:
@@ -87,11 +134,13 @@ def problems(n=10, skills=None, levels=(1, 2, 3), seed=0, source="gym", include_
 
 
 def _resolve(attempt, bank):
+    """A stored problem keeps its own gold. A caller cannot overwrite a banked answer."""
     problem_id = attempt.get("id")
     stored = bank.items.get(problem_id) if problem_id else None
-    gold = attempt.get("answer")
-    if gold is None and stored is not None:
+    if stored is not None:
         gold = stored["answer"]
+    else:
+        gold = attempt.get("answer")
     skill = attempt.get("skill") or (stored or {}).get("skill") or "unknown"
     question = attempt.get("question") or (stored or {}).get("question")
     return gold, skill, question
@@ -153,7 +202,27 @@ def _same_site(headers):
     return site in ("same-origin", "none")
 
 
-def make_handler(bank):
+def require_local_or_token(host, token):
+    """Localhost is open. Any other bind needs a token, or the held-out gold would be exposed."""
+    if host in LOOPBACK:
+        return
+    if not token:
+        raise ValueError("refusing a non-local checker with no token")
+
+
+def token_ok(headers, token):
+    if not token:
+        return True
+    header = headers.get("Authorization") or ""
+    supplied = headers.get("X-Math-Studio-Token") or ""
+    if header.lower().startswith("bearer "):
+        supplied = header[7:].strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied, token)
+
+
+def make_handler(bank, token=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -178,21 +247,31 @@ def make_handler(bank):
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _authorized(self):
+            if token_ok(self.headers, token):
+                return True
+            self._send(401, {"error": "token required"})
+            return False
+
         def do_GET(self):
+            if not self._authorized():
+                return
             path = self.path.split("?", 1)[0]
             if path == "/v1/skills":
-                self._send(200, {"skills": list(G.SKILLS), "algebra": list(G.ALGEBRA_SKILLS)})
+                self._send(200, {"skills": list(G.SKILLS), "algebra": list(G.ALGEBRA_SKILLS), "checker": G.checker_backend()})
                 return
             if path == "/v1/exam":
                 items = [_public(problem, f"heldout-{i}", False) for i, problem in enumerate(H.exam())]
                 self._send(200, {"exam": "heldout", "problems": items})
                 return
             if path in ("/", "/health"):
-                self._send(200, {"status": "online", "service": "Math Studio checker"})
+                self._send(200, {"status": "online", "service": "Math Studio checker", "checker": G.checker_backend()})
                 return
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            if not self._authorized():
+                return
             if not _same_site(self.headers):
                 self._send(403, {"error": "cross-site request refused"})
                 return
@@ -224,17 +303,22 @@ def make_handler(bank):
     return Handler
 
 
-def serve(host="127.0.0.1", port=8765, bank=None):
-    """Serve until interrupted. Returns the server after it is bound when used from tests via a thread."""
-    httpd = ThreadingHTTPServer((host, port), make_handler(bank or BANK))
+def serve(host="127.0.0.1", port=8765, bank=None, token=None):
+    """Serve until interrupted. A non-local bind requires token."""
+    require_local_or_token(host, token)
+    httpd = ThreadingHTTPServer((host, port), make_handler(bank or BANK, token=token))
     httpd.serve_forever()
     return httpd
 
 
-def bind(host="127.0.0.1", port=0):
-    """Bind a server without serving, so a test can run it in a thread. port 0 picks a free port."""
-    bank = Bank()
-    httpd = ThreadingHTTPServer((host, port), make_handler(bank))
+def bind(host="127.0.0.1", port=0, token=None):
+    """Bind a server without serving, so a test can run it in a thread. port 0 picks a free port.
+
+    The test bank is memory-only so a test run does not write the shared bank file.
+    """
+    require_local_or_token(host, token)
+    bank = Bank(path=None)
+    httpd = ThreadingHTTPServer((host, port), make_handler(bank, token=token))
     return httpd
 
 
@@ -242,6 +326,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Math Studio checker for any agent")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token", default=None, help="Required when --host is not localhost")
     args = parser.parse_args()
-    print(f"--> Math Studio checker on http://{args.host}:{args.port}")
-    serve(args.host, args.port)
+    try:
+        require_local_or_token(args.host, args.token)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"--> Math Studio checker on http://{args.host}:{args.port} ({G.checker_backend()})")
+    serve(args.host, args.port, token=args.token)

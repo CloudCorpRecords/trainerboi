@@ -706,8 +706,8 @@ async def math_start(req: Request):
     d = os.path.join(RUNS, name, "math")
     os.makedirs(d, exist_ok=True)
     cmd = [sys.executable, "-u", "math_lab.py", "--name", name, "--model", b.get("model") or "Qwen/Qwen2.5-0.5B-Instruct",
-           "--rounds", str(int(b.get("rounds", 3))), "--problems", str(int(b.get("problems", 400))),
-           "--samples", str(int(b.get("samples", 4))), "--max_level", str(int(b.get("max_level", 3)))]
+           "--rounds", str(int(b.get("rounds", 1))), "--problems", str(int(b.get("problems", 64))),
+           "--samples", str(int(b.get("samples", 4))), "--max_level", str(int(b.get("max_level", 2)))]
     log = open(os.path.join(d, "console.log"), "w", encoding="utf-8")
     subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=CHILD_ENV, creationflags=NOWIN)
     return {"name": name}
@@ -732,10 +732,23 @@ def _same_site(req: Request):
         err("cross-site request refused", 403)
 
 
+def _body_limit(req: Request):
+    raw = req.headers.get("content-length")
+    if raw is None:
+        return
+    try:
+        length = int(raw)
+    except ValueError:
+        err("bad content length")
+    if length > 1_000_000:
+        err("request body is too large", 413)
+
+
 @app.post("/api/math/problems")
 async def math_problems(req: Request):
     """Problems for any agent. Answers stay on the server unless include_answer is set."""
     _same_site(req)
+    _body_limit(req)
     import math_studio
     body = await req.json()
     try:
@@ -752,6 +765,7 @@ async def math_problems(req: Request):
 async def math_grade(req: Request):
     """Grade attempts and return a per-skill weakness map. The gold answer is not returned."""
     _same_site(req)
+    _body_limit(req)
     import math_studio
     body = await req.json()
     try:
@@ -769,6 +783,7 @@ def math_exam():
 @app.post("/api/math/weakness")
 async def math_weakness(req: Request):
     _same_site(req)
+    _body_limit(req)
     import math_studio
     body = await req.json()
     try:

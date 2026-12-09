@@ -53,24 +53,16 @@ def reward_reasoning_shown(prompts, completions, **kw):
 
 
 def reward_math_lab(prompts, completions, answer=None, **kw):
-    """Math Lab reward: a correct answer scores, shown work scores only when the answer is correct.
+    """Math Lab reward: only a correct answer scores.
 
-    Length on its own scores nothing, so a long wrong attempt does not beat a short wrong one,
-    and a correct solution that shows the steps beats a bare correct number.
+    A box and shown work add a bonus only on a correct answer. A long wrong
+    attempt scores the same as a short wrong one: zero.
     """
-    import math_gym
     import math_signal
     out = []
     for completion, gold in zip(completions, answer or [None] * len(completions)):
-        text = _text(completion)
         expected = str(gold).split("####")[-1].strip() if gold is not None else None
-        correct = expected is not None and math_gym.is_correct(text, expected)
-        score = 1.0 if correct else 0.0
-        if math_gym.has_boxed(text):
-            score += 0.1
-        if correct and math_signal.shows_work(text):
-            score += 0.15
-        out.append(score)
+        out.append(math_signal.score_math_lab(_text(completion), expected))
     return out
 
 

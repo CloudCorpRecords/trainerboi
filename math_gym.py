@@ -385,6 +385,26 @@ def _numeric_equal(left, right):
     return True
 
 
+def checker_backend():
+    """sympy when it is installed, otherwise the numeric polynomial check.
+
+    The app pins sympy. A machine without it still grades, and says so once,
+    because the numeric check can agree with a different expression at a few points.
+    """
+    global _CHECKER_WARNED
+    try:
+        import sympy  # optional: the dependency-free test run does not install it
+    except ImportError:
+        if not _CHECKER_WARNED:
+            _CHECKER_WARNED = True
+            print("--> sympy is not installed; algebra is checked numerically. pip install sympy==1.14.0", flush=True)
+        return "numeric"
+    return "sympy"
+
+
+_CHECKER_WARNED = False
+
+
 def _sympy_equal(left, right):
     """Exact algebraic comparison when sympy is installed.
 

@@ -1,16 +1,21 @@
 """
 math_lab.py - Verified self-improvement for maths ("Math Lab").
 
-Each round:  1) test the model on a gym exam and on a held-out exam the gym did not write
-             2) generate NEW practice problems aimed at its weakest skills
-             3) let it attempt each problem several times
-             4) keep groups that contain both a correct and an incorrect attempt
-             5) GRPO on those groups, with the original model as the KL anchor, then merge
+A short run is the default: one round, a small scout, levels 1–2. The held-out exam
+is the result. The gym exam only steers practice.
 
-When too few groups are mixed, the round falls back to a short warmup on correct attempts
-that show the work (longer reasoning first). All-correct and all-wrong groups are dropped.
+Each round:  1) grade the gym exam and the held-out exam with the adapter still on
+             2) scout a small set of new problems aimed at the weak skills
+             3) keep groups that contain both a correct and an incorrect attempt
+             4) GRPO on those groups, with the original model as the KL anchor
+             5) merge the adapter once, when the run finishes
 
-  python math_lab.py --model Qwen/Qwen2.5-1.5B-Instruct --rounds 3 --problems 600 --name math1
+The first run writes a short format warmup so a small model learns to finish in
+\\boxed{}. When too few groups are mixed, the round uses correct attempts that
+show the work. All-correct and all-wrong groups are dropped. Difficulty climbs
+only after a round that still had mixed groups.
+
+  python math_lab.py --model Qwen/Qwen2.5-0.5B-Instruct --name math1
 """
 
 import os
@@ -29,6 +34,7 @@ import math_heldout as H
 import math_signal as S
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+FORMAT_WARMUP_N = 24
 
 
 class Lab:
@@ -45,7 +51,9 @@ class Lab:
                 with open(prev, encoding="utf-8") as f:
                     old = json.load(f)
                 for k in ("rounds", "kept", "baseline", "current_model", "latest", "recoveries",
-                          "adapter", "anchor_model", "heldout_baseline", "heldout_latest"):
+                          "adapter", "anchor_model", "heldout_baseline", "heldout_latest",
+                          "format_warmup", "warmup_questions", "commands", "heldout_ids",
+                          "heldout_n", "seed", "per_skill", "exam_size", "checker"):
                     if k in old:
                         self.s[k] = old[k]
                 self.s["started_at"] = old.get("started_at", self.s["started_at"])
@@ -93,6 +101,63 @@ def free(model):
     import device_utils
     del model
     device_utils.empty_cache()
+
+
+def load_exam(model_path, adapter=None):
+    """Load the anchor, with the LoRA on top when a round has one.
+
+    Grading uses this directly. A full merged copy is written once, at the end,
+    so chat and export have a plain model folder.
+    """
+    tok, model = load(model_path)
+    if not adapter:
+        return tok, model
+    from peft import PeftModel
+    import device_utils
+    model = PeftModel.from_pretrained(model, adapter).eval()
+    return tok, device_utils.to_device(model)
+
+
+def loop_start(rounds, rounds_total):
+    """What the loop should do next.
+
+    A round that finished training and has not been graded yet is graded before
+    any new training, so a crash during the exam does not train that round again.
+    """
+    if not rounds:
+        return "baseline", 0
+    if rounds[-1].get("exam_state") == "pending":
+        return "grade", rounds[-1]["round"]
+    nxt = len(rounds)
+    if nxt > rounds_total:
+        return "finish", None
+    return "train", nxt
+
+
+def run_train(lab, cmd, log_path, env):
+    """Run one trainer subprocess. On a GPU error, cool down and retry a smaller run."""
+    import friendly_errors
+    import gpu_guard
+    gpu_guard.wait_until_cool(66)
+    for attempt in range(1, 5):
+        with open(log_path, "w", encoding="utf-8") as log:
+            rc = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
+        if rc == 0:
+            return
+        tail = open(log_path, encoding="utf-8", errors="replace").read()[-2500:]
+        kind = (friendly_errors.explain(tail) or {}).get("key")
+        if attempt == 4 or kind not in ("gpu_hw", "oom"):
+            raise RuntimeError(f"Training failed:\n{tail}")
+        lab.phase(f"The GPU hit an error ({kind}); cooling down and retrying ({attempt}/3)")
+        if kind == "oom" and "--max_completion" in cmd:
+            slot = cmd.index("--max_completion") + 1
+            cmd[slot] = str(max(64, int(cmd[slot]) // 2))
+        elif kind == "oom" and "--batch_size" in cmd:
+            cmd[cmd.index("--batch_size") + 1] = "2"
+            if "--grad_accum" in cmd:
+                cmd[cmd.index("--grad_accum") + 1] = "8"
+        gpu_guard.wait_until_cool(62)
 
 
 def generate(tok, model, prompts, k=1, temperature=0.0, max_new=320, bs=24, guard=None, progress=None):
@@ -171,158 +236,214 @@ def main(a):
 def _main(lab, a):
     from gpu_guard import ThermalGuard
     guard = ThermalGuard(max_temp=min(76.0, float(os.environ.get("TB_MAX_GPU_TEMP", 76)) or 76.0), hysteresis=8.0, check_every_s=1.0)
-    levels = tuple(range(a.min_level, a.max_level + 1))
-    # exam: balanced across skills, fixed seed -> every round is graded on the same questions
-    per_skill = max(2, a.exam // len(G.SKILLS))
-    exam = []
-    for i, s in enumerate(G.SKILLS):
-        r = random.Random(1000 + i)
-        seen = set()
-        while len([p for p in exam if p["skill"] == s]) < per_skill:
-            p = G.problem(s, r.choice(levels), r)
-            if p["question"] not in seen:
-                seen.add(p["question"])
-                exam.append(p)
-    random.Random(7).shuffle(exam)
-    lab.s["exam_size"] = len(exam)
-
-    resumed = bool(lab.s["rounds"])
-    base = (lab.s.get("current_model") or a.model) if resumed else a.model
-    anchor = lab.s["anchor_model"]
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONWARNINGS="ignore")
+    from_disk = bool(lab.s["rounds"])
+    seed = lab.s.get("seed", a.seed)
+    lab.s["seed"] = seed
     heldout = H.exam()
-    lab.phase("Loading model" + (" (continuing after a GPU hiccup)" if resumed else ""))
-    tok, model = load(base)
-    if resumed:
-        res = lab.s["rounds"][-1]
+    lab.s["heldout_ids"] = [f"heldout-{i}" for i in range(len(heldout))]
+    lab.s["heldout_n"] = len(heldout)
+    lab.s["checker"] = G.checker_backend()
+    anchor = lab.s["anchor_model"]
+    exam_levels = tuple(range(a.min_level, a.max_level + 1))
+    if from_disk and lab.s.get("exam_size"):
+        per_skill = max(1, round(lab.s["exam_size"] / max(len(G.SKILLS), 1)))
     else:
-        res = run_exam(lab, tok, model, exam, "Before training", guard)
-        held = run_exam(lab, tok, model, heldout, "Held-out, before training", guard)
-        lab.s["baseline"] = res
-        lab.s["heldout_baseline"] = held
-        lab.s["rounds"].append(_round_record(res, held, extra={"round": 0}))
-        lab.save()
-    weights = S.weakness(res["skills"])
+        per_skill = 2 if a.exam <= 0 else max(1, a.exam // len(G.SKILLS))
+    lab.s["per_skill"] = per_skill
+    exam = []
+    for i, skill in enumerate(G.SKILLS):
+        rng = random.Random(1000 + i + seed * 17)
+        seen = set()
+        tries = 0
+        while len([p for p in exam if p["skill"] == skill]) < per_skill and tries < per_skill * 40:
+            tries += 1
+            problem = G.problem(skill, rng.choice(exam_levels), rng)
+            if problem["question"] not in seen:
+                seen.add(problem["question"])
+                exam.append(problem)
+    random.Random(7 + seed).shuffle(exam)
+    lab.s["exam_size"] = len(exam)
+    exam_q = {p["question"] for p in exam} | H.questions()
+    tok, model = None, None
 
-    for rnd in range(len(lab.s["rounds"]), a.rounds + 1):
-        lab.phase(f"Round {rnd}/{a.rounds}: writing practice problems")
-        # steer practice at weak skills; raise difficulty when the model is doing well overall
-        lv = tuple(range(a.min_level, min(a.max_level, a.min_level + 1 + (1 if res["overall"] > 0.6 else 0) + rnd // 2) + 1))
-        probs = G.make_set(a.problems, levels=lv, weights=weights, seed=rnd * 101 + 5)
-        exam_q = {p["question"] for p in exam} | H.questions()
-        probs = [p for p in probs if p["question"] not in exam_q]  # never practise on either exam
+    def unload():
+        nonlocal tok, model
+        if model is not None:
+            free(model)
+            tok, model = None, None
 
-        attempts = max(2, a.samples)
-        lab.phase(f"Round {rnd}/{a.rounds}: solving {len(probs)} problems × {attempts} attempts")
-        outs = generate(tok, model, [G.prompt_text(p) for p in probs], k=attempts, temperature=a.temperature, max_new=a.max_new,
-                        bs=max(4, 96 // attempts), guard=guard,
-                        progress=lambda d, t: lab.phase(f"Round {rnd}/{a.rounds}: practising {d}/{t} problems"))
-        plan = S.learn_plan(probs, outs, min_mixed=a.min_mixed, keep=a.keep_per_problem)
-        stats = plan["stats"]
-        lab.phase(
-            f"Round {rnd}/{a.rounds}: {stats['mixed']} mixed groups, {stats['all_correct']} all correct, {stats['all_wrong']} all wrong",
-            last_round={"round": rnd, "problems": len(probs), **stats, "levels": list(lv), "learn": plan["mode"]},
-        )
-        if plan["mode"] == "skip":
-            lab.phase(f"Round {rnd}: no mixed groups and too few correct attempts to warm up on - stopping early")
-            break
-        data_path = os.path.join(lab.mdir, f"round{rnd}.jsonl")
-        if plan["mode"] == "grpo":
-            rows = [{"prompt": G.prompt_text(p), "answer": p["answer"]} for p in plan["problems"]]
-            kept = len(rows)
-            steps = max(30, min(160, kept * 2))
-            generations = max(2, a.samples)
-            phase = f"Round {rnd}/{a.rounds}: GRPO on {kept} mixed problems ({steps} steps), anchored to the starting model"
-            cmd = [sys.executable, "-u", "train_llm_grpo.py", "--model", anchor, "--dataset", "math_lab",
-                   "--dataset_file", data_path, "--reward", "math_lab", "--num_generations", str(generations),
-                   "--max_completion", str(a.max_new), "--max_steps", str(steps), "--batch_size", "1",
-                   "--grad_accum", "4", "--lr", str(a.grpo_lr), "--lora_r", "16", "--save_steps", "100000",
-                   "--sample_every", "0", "--output_dir", out_dir_rel(a, rnd)]
-        else:
-            rows = plan["rows"]
-            random.Random(rnd).shuffle(rows)
-            kept = len(rows)
-            steps = max(30, min(200, int(kept * a.epochs / 8)))
-            phase = f"Round {rnd}/{a.rounds}: warmup on {kept} correct attempts that show the work ({steps} steps)"
-            cmd = [sys.executable, "-u", "train_llm_sft.py", "--model", anchor, "--dataset", data_path, "--backend", "hf",
-                   "--mode", "lora", "--max_steps", str(steps), "--batch_size", "4", "--grad_accum", "4",
-                   "--lr", str(a.lr), "--max_seq_len", "768", "--lora_r", "32", "--lora_alpha", "64",
-                   "--save_steps", "100000", "--sample_every", "0", "--eval_ratio", "0.02",
-                   "--output_dir", out_dir_rel(a, rnd)]
-        if lab.s.get("adapter"):
-            cmd += ["--init_adapter", lab.s["adapter"]]
-        with open(data_path, "w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        lab.s["kept"] += kept
-        lab.phase(phase)
+    def ensure_loaded():
+        nonlocal tok, model
+        if model is None:
+            lab.phase("Loading model" + (" (continuing after a GPU hiccup)" if from_disk else ""))
+            tok, model = load_exam(anchor, lab.s.get("adapter"))
 
-        free(model)
-        del tok
-        out_dir = out_dir_rel(a, rnd)
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONWARNINGS="ignore")
-        import friendly_errors
-        import gpu_guard
-        gpu_guard.wait_until_cool(66)  # generating hundreds of answers heats the GPU; start training cool
-        for attempt in range(1, 5):
-            log = open(os.path.join(lab.mdir, f"round{rnd}.log"), "w", encoding="utf-8")
-            rc = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
-            log.close()
-            if rc == 0:
-                break
-            tail = open(os.path.join(lab.mdir, f"round{rnd}.log"), encoding="utf-8", errors="replace").read()[-2500:]
-            kind = (friendly_errors.explain(tail) or {}).get("key")
-            if attempt == 4 or kind not in ("gpu_hw", "oom"):
-                raise RuntimeError(f"Training in round {rnd} failed:\n{tail}")
-            lab.phase(f"Round {rnd}/{a.rounds}: the GPU hit an error ({kind}); cooling down and retrying ({attempt}/3)")
-            if kind == "oom" and "--max_completion" in cmd:
-                slot = cmd.index("--max_completion") + 1
-                cmd[slot] = str(max(64, int(cmd[slot]) // 2))
-            elif kind == "oom" and "--batch_size" in cmd:
-                cmd[cmd.index("--batch_size") + 1] = "2"
-                cmd[cmd.index("--grad_accum") + 1] = "8"
-            gpu_guard.wait_until_cool(62)
-        lab.phase(f"Round {rnd}/{a.rounds}: merging the new skills into the model")
-        merged = os.path.join(ROOT, "runs", a.name, f"round{rnd}", "merged")
-        rc = subprocess.run([sys.executable, "merge_lora.py", "--adapter", os.path.join(out_dir, "final"), "--out", merged], cwd=ROOT,
-                            capture_output=True, text=True, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if rc.returncode != 0:
-            raise RuntimeError("Merge failed:\n" + rc.stderr[-1200:])
-        base = merged
-        lab.s["current_model"] = merged
-        lab.s["adapter"] = os.path.join(ROOT, out_dir, "final")
-        tok, model = load(base)
-        res = run_exam(lab, tok, model, exam, f"After round {rnd}", guard)
-        held = run_exam(lab, tok, model, heldout, f"Held-out, after round {rnd}", guard)
-        lab.s["rounds"].append(_round_record(res, held, kept=kept, extra={
-            "round": rnd, "learn": plan["mode"], "mixed": stats["mixed"],
-            "all_correct": stats["all_correct"], "all_wrong": stats["all_wrong"],
-        }))
+    def grade_record(record, gym_label, held_label):
+        ensure_loaded()
+        res = run_exam(lab, tok, model, exam, gym_label, guard)
+        held = run_exam(lab, tok, model, heldout, held_label, guard)
+        record.update({
+            "label": res["label"], "overall": res["overall"], "skills": res["skills"], "boxed_pct": res["boxed_pct"],
+            "heldout": held["overall"], "heldout_boxed_pct": held["boxed_pct"], "exam_state": "done",
+        })
         lab.s["latest"] = res
         lab.s["heldout_latest"] = held
+        if record.get("round") == 0:
+            lab.s["baseline"] = res
+            lab.s["heldout_baseline"] = held
         lab.save()
-        weights = S.weakness(res["skills"])
-    lab.s["final_model"] = base
-    lab.phase("Finished", final_model=base)
+        return res
+
+    def maybe_warmup():
+        if lab.s.get("adapter") or lab.s.get("format_warmup"):
+            return
+        if from_disk and lab.s.get("current_model"):
+            return
+        blocked = exam_q | set(lab.s.get("warmup_questions") or [])
+        pool = [p for p in G.make_set(FORMAT_WARMUP_N + 8, levels=(a.min_level,), seed=seed + 3) if p["question"] not in blocked]
+        pool = pool[:FORMAT_WARMUP_N]
+        if len(pool) < 8:
+            lab.phase("Format warmup skipped: not enough fresh easy problems")
+            lab.s["format_warmup"] = {"skipped": True}
+            lab.save()
+            return
+        rows = S.format_warmup_rows(pool)
+        data_path = os.path.join(lab.mdir, "warmup.jsonl")
+        with open(data_path, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        rel = os.path.join("runs", a.name, "warmup")
+        steps = 30
+        cmd = [sys.executable, "-u", "train_llm_sft.py", "--model", anchor, "--dataset", data_path, "--backend", "hf",
+               "--mode", "lora", "--max_steps", str(steps), "--batch_size", "4", "--grad_accum", "4",
+               "--lr", str(a.lr), "--max_seq_len", "768", "--lora_r", "16", "--lora_alpha", "32",
+               "--save_steps", "100000", "--sample_every", "0", "--eval_ratio", "0.0",
+               "--output_dir", rel]
+        lab.phase(f"Format warmup: {len(rows)} easy problems, so answers land in a box")
+        unload()
+        run_train(lab, cmd, os.path.join(lab.mdir, "warmup.log"), env)
+        lab.s["adapter"] = os.path.join(ROOT, rel, "final")
+        lab.s["format_warmup"] = {"problems": len(rows), "steps": steps, "command": cmd}
+        lab.s["warmup_questions"] = [p["question"] for p in pool]
+        lab.s.setdefault("commands", []).append({"round": "warmup", "cmd": cmd})
+        lab.save()
+
+    while True:
+        action, rnd = loop_start(lab.s["rounds"], a.rounds)
+        if action == "finish":
+            break
+        if action == "baseline":
+            record = {"round": 0, "learn": "baseline", "exam_state": "pending", "kept": 0}
+            lab.s["rounds"].append(record)
+            grade_record(record, "Before training", "Held-out, before training")
+            unload()
+            continue
+        if action == "train":
+            maybe_warmup()
+            done = [r for r in lab.s["rounds"] if r.get("exam_state") != "pending" and "skills" in r]
+            weights = S.weakness(done[-1]["skills"]) if done else {skill: 1.0 for skill in G.SKILLS}
+            mixed_done = sum(1 for r in lab.s["rounds"] if r.get("learn") == "grpo" and r.get("exam_state") != "pending" and (r.get("mixed") or 0) >= a.min_mixed)
+            lv = S.practice_levels(a.min_level, a.max_level, mixed_done)
+            blocked = exam_q | set(lab.s.get("warmup_questions") or [])
+            lab.phase(f"Round {rnd}/{a.rounds}: writing practice problems")
+            probs = [p for p in G.make_set(a.problems, levels=lv, weights=weights, seed=rnd * 101 + 5 + seed) if p["question"] not in blocked]
+            attempts = max(2, a.samples)
+            ensure_loaded()
+            lab.phase(f"Round {rnd}/{a.rounds}: solving {len(probs)} problems × {attempts} attempts")
+            outs = generate(tok, model, [G.prompt_text(p) for p in probs], k=attempts, temperature=a.temperature, max_new=a.max_new,
+                            bs=max(4, 96 // attempts), guard=guard,
+                            progress=lambda done_n, total: lab.phase(f"Round {rnd}/{a.rounds}: practising {done_n}/{total} problems"))
+            plan = S.learn_plan(probs, outs, min_mixed=a.min_mixed, keep=a.keep_per_problem)
+            stats = plan["stats"]
+            lab.phase(
+                f"Round {rnd}/{a.rounds}: {stats['mixed']} mixed groups, {stats['all_correct']} all correct, {stats['all_wrong']} all wrong",
+                last_round={"round": rnd, "problems": len(probs), **stats, "levels": list(lv), "learn": plan["mode"]},
+            )
+            if plan["mode"] == "skip":
+                lab.phase(f"Round {rnd}: no mixed groups and too few correct attempts to warm up on - stopping early")
+                unload()
+                break
+            data_path = os.path.join(lab.mdir, f"round{rnd}.jsonl")
+            if plan["mode"] == "grpo":
+                rows = [{"prompt": G.prompt_text(p), "answer": p["answer"]} for p in plan["problems"]]
+                kept = len(rows)
+                steps = max(30, min(160, kept * 2))
+                generations = max(2, a.samples)
+                phase = f"Round {rnd}/{a.rounds}: GRPO on {kept} mixed problems ({steps} steps), anchored to the starting model"
+                cmd = [sys.executable, "-u", "train_llm_grpo.py", "--model", anchor, "--dataset", "math_lab",
+                       "--dataset_file", data_path, "--reward", "math_lab", "--num_generations", str(generations),
+                       "--max_completion", str(a.max_new), "--max_steps", str(steps), "--batch_size", "1",
+                       "--grad_accum", "4", "--lr", str(a.grpo_lr), "--lora_r", "16", "--save_steps", "100000",
+                       "--sample_every", "0", "--output_dir", out_dir_rel(a, rnd)]
+            else:
+                rows = plan["rows"]
+                random.Random(rnd + seed).shuffle(rows)
+                kept = len(rows)
+                steps = max(30, min(200, int(kept * a.epochs / 8)))
+                phase = f"Round {rnd}/{a.rounds}: warmup on {kept} correct attempts that show the work ({steps} steps)"
+                cmd = [sys.executable, "-u", "train_llm_sft.py", "--model", anchor, "--dataset", data_path, "--backend", "hf",
+                       "--mode", "lora", "--max_steps", str(steps), "--batch_size", "4", "--grad_accum", "4",
+                       "--lr", str(a.lr), "--max_seq_len", "768", "--lora_r", "32", "--lora_alpha", "64",
+                       "--save_steps", "100000", "--sample_every", "0", "--eval_ratio", "0.02",
+                       "--output_dir", out_dir_rel(a, rnd)]
+            if lab.s.get("adapter"):
+                cmd += ["--init_adapter", lab.s["adapter"]]
+            with open(data_path, "w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            lab.phase(phase)
+            unload()
+            run_train(lab, cmd, os.path.join(lab.mdir, f"round{rnd}.log"), env)
+            record = {
+                "round": rnd, "exam_state": "pending", "learn": plan["mode"], "kept": kept,
+                "mixed": stats["mixed"], "all_correct": stats["all_correct"], "all_wrong": stats["all_wrong"],
+                "levels": list(lv), "command": cmd,
+            }
+            lab.s["rounds"].append(record)
+            lab.s["adapter"] = os.path.join(ROOT, out_dir_rel(a, rnd), "final")
+            lab.s["kept"] = lab.s.get("kept", 0) + kept
+            lab.s.setdefault("commands", []).append({"round": rnd, "cmd": cmd})
+            lab.save()
+        record = lab.s["rounds"][-1]
+        if rnd == 0:
+            grade_record(record, "Before training", "Held-out, before training")
+        else:
+            grade_record(record, f"After round {rnd}", f"Held-out, after round {rnd}")
+
+    unload()
+    if lab.s.get("adapter"):
+        merged = os.path.join(ROOT, "runs", a.name, "merged")
+        lab.phase("Merging the adapter into a model you can chat with")
+        rc = subprocess.run([sys.executable, "merge_lora.py", "--adapter", lab.s["adapter"], "--out", merged], cwd=ROOT,
+                            capture_output=True, text=True, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if rc.returncode != 0:
+            raise RuntimeError("Merge failed:\n" + (rc.stderr or "")[-1200:])
+        lab.s["final_model"] = merged
+        lab.s["current_model"] = merged
+    else:
+        lab.s["final_model"] = anchor
+    lab.phase("Finished", final_model=lab.s["final_model"])
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Math Lab: verified self-improvement")
     p.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("--name", default=f"math-{time.strftime('%m%d-%H%M')}")
-    p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--problems", type=int, default=400, help="new practice problems per round")
+    p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--problems", type=int, default=64, help="scout problems per round; only mixed groups are trained")
     p.add_argument("--samples", type=int, default=4, help="attempts per problem")
     p.add_argument("--keep_per_problem", type=int, default=2)
-    p.add_argument("--exam", type=int, default=170, help="exam questions (spread over all skills)")
+    p.add_argument("--exam", type=int, default=0, help="0 = two gym questions per skill. The held-out exam is the result.")
     p.add_argument("--min_level", type=int, default=1)
-    p.add_argument("--max_level", type=int, default=4)
+    p.add_argument("--max_level", type=int, default=2)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--max_new", type=int, default=320)
     p.add_argument("--epochs", type=float, default=2.0)
     p.add_argument("--lr", type=float, default=1e-4, help="Learning rate for a cold-start warmup")
     p.add_argument("--grpo_lr", type=float, default=5e-6, help="Learning rate for the GRPO learn step")
     p.add_argument("--min_mixed", type=int, default=8, help="Mixed groups required before a round runs GRPO")
+    p.add_argument("--seed", type=int, default=0, help="Seed for the gym exam and the scout. The held-out exam does not use it.")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()

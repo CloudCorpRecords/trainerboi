@@ -81,3 +81,44 @@ def learn_plan(problems, completions, min_mixed=8, min_cold=8, keep=2):
 def weakness(skill_accuracy):
     """Practice weights: weak skills are sampled more often. Accuracy is in 0..1."""
     return {skill: round((1.0 - float(acc)) + 0.15, 4) for skill, acc in skill_accuracy.items()}
+
+
+def score_math_lab(text, gold):
+    """Score one attempt. A wrong answer scores 0, boxed or not.
+
+    A correct answer scores 1. A box adds 0.1 and shown work adds 0.15, and
+    both bonuses count only when the answer itself is correct.
+    """
+    if gold is None or not G.is_correct(text, gold):
+        return 0.0
+    score = 1.0
+    if G.has_boxed(text or ""):
+        score += 0.1
+    if shows_work(text):
+        score += 0.15
+    return score
+
+
+def practice_levels(min_level, max_level, mixed_rounds):
+    """Open the next level only after a round that had mixed groups to learn from."""
+    lo = int(min_level)
+    hi = min(int(max_level), lo + max(0, int(mixed_rounds)))
+    if hi < lo:
+        hi = lo
+    return tuple(range(lo, hi + 1))
+
+
+def format_warmup_rows(problems):
+    """Short gold traces that teach the model to finish in \\boxed{}.
+
+    These rows are practice problems, never held-out items. The caller keeps
+    them out of both exams.
+    """
+    rows = []
+    for problem in problems:
+        answer = str(problem["answer"])
+        rows.append({"messages": [
+            {"role": "user", "content": G.prompt_text(problem)},
+            {"role": "assistant", "content": f"The result is {answer}.\n\\boxed{{{answer}}}"},
+        ]})
+    return rows
